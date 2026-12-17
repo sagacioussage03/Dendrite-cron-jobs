@@ -1,280 +1,92 @@
-# 🧠 Synapse — Cron Jobs Tab Integration Context
+# ⏰ Dendrite-cron-jobs
 
-> This document provides all the context needed to build a "Cron Jobs" management tab in **Project Synapse** (FastAPI + React/Vite). Hand this to another AI along with the Synapse codebase.
+Scheduled scripts for the Xiaomi 11 Lite 5G NE Termux server. `crond` (from `cronie`) runs them on a schedule, and the **Cron** tab in [Synapse](../Synapse) lets you view and toggle them.
+
+```
+crond ──reads──▶ crontab ──runs──▶ scripts in ~/projects/Dendrite-cron-jobs/
+                    ▲
+Synapse Cron tab ───┘ (comments / uncomments crontab lines)
+```
+
+Deployment and manual crontab commands are in [SETUP.md](./SETUP.md).
 
 ---
 
-## What This Feature Does
+## Jobs
 
-Adds a new **"Cron Jobs"** tab to the Synapse dashboard that lets you:
-- **View** all registered cron jobs (name, schedule, status, last run time)
-- **Toggle** individual cron jobs on/off via a switch
-- **See** a human-readable description of what each job does and when it runs
+| Job | Script | Schedule | Cron expression | What it does |
+|-----|--------|----------|-----------------|--------------|
+| **Stand-Up Reminder** | `stand_up_reminder/stand_up_reminder.sh` | Hourly, 8 AM – 10 PM | `0 8-22 * * *` | Vibrates twice, then speaks three escalating reminders via `termux-tts-speak`. Logs to `reminder.log` (see Notes). |
+| **News Reader** | `news_reader/news_reader_reminder.sh` | Daily 8:05 AM | `5 8 * * *` | Activates `.venv_news_reader` and runs `news_reader.py`, which speaks a spoken briefing: greeting, time, weather (wttr.in, city `Pune`), market snapshot (Nifty 50, S&P 500, NASDAQ via Yahoo Finance), 5 headlines each for India / World / Technology (Google News RSS), a quote and a sign-off. |
+| **Battery Checker** | `battery_checker/battery_monitor.sh` | Every 15 min (:02, :17, :32, :47) | `2,17,32,47 * * * *` | Reads `termux-battery-status`. If the charge is below 15% and the phone is `DISCHARGING`, vibrates and speaks a request to plug in the charger. Silent otherwise. Logs to `battery_checker/battery.log`. |
 
 ---
 
-## How Cron Works on the Server
-
-### The Stack
+## Repository layout
 
 ```
-crond (daemon) ──reads──▶ crontab (schedule file) ──triggers──▶ bash scripts (in ~/projects/cron-jobs/)
+Dendrite-cron-jobs/
+├── stand_up_reminder/
+│   └── stand_up_reminder.sh
+├── news_reader/
+│   ├── news_reader.py          # the briefing generator
+│   ├── news_reader_reminder.sh # venv wrapper used by cron
+│   └── requirements.txt        # feedparser, requests
+├── battery_checker/
+│   └── battery_monitor.sh
+├── README.md
+└── SETUP.md
 ```
 
-- **`crond`**: Background daemon that checks the crontab every minute. Started on boot via `~/.termux/boot/start-crond`.
-- **`crontab`**: A per-user schedule file. Managed via the `crontab` CLI tool.
-- **Scripts**: Bash scripts stored in `~/projects/cron-jobs/`. Each script is a self-contained task.
-
-### Key CLI Commands (What the Backend Will Execute)
+The News Reader needs its own virtualenv next to its scripts:
 
 ```bash
-# List all cron entries
-crontab -l
-
-# Add a new cron entry (append without destroying existing ones)
-(crontab -l 2>/dev/null; echo "0 8-22 * * * ~/projects/cron-jobs/stand_up_reminder.sh") | crontab -
-
-# Remove a cron entry by script name
-crontab -l | grep -v "stand_up_reminder.sh" | crontab -
-
-# Disable a cron entry (comment it out — keeps it in the crontab but inactive)
-crontab -l | sed 's|^\(.*stand_up_reminder.sh\)$|#\1|' | crontab -
-
-# Enable a cron entry (uncomment it)
-crontab -l | sed 's|^#\(.*stand_up_reminder.sh\)$|\1|' | crontab -
-
-# Check if crond is running
-pgrep crond && echo "running" || echo "stopped"
-
-# Start / stop crond
-crond          # start
-pkill crond    # stop
+cd ~/projects/Dendrite-cron-jobs/news_reader
+python -m venv .venv_news_reader
+source .venv_news_reader/bin/activate
+pip install -r requirements.txt
 ```
 
 ---
 
-## Recommended Architecture
+## How Synapse integrates
 
-### Data Model
+Synapse (`backend/routers/cronjobs/`) combines two sources:
 
-Each cron job is represented by a **metadata JSON file** stored alongside the script. This avoids needing a database for cron state.
+| Source | Role |
+|--------|------|
+| **Live crontab** (`crontab -l`) | **Source of truth** for whether a job is enabled. A job is enabled if a line containing its script name is not commented out. |
+| **`Synapse/backend/routers/cronjobs/jobs.json`** | Display metadata: `id`, `name`, `description`, `script`, `cron_expression`, `enabled`, `created_at`. |
 
-**File**: `~/projects/cron-jobs/jobs.json`
+`script` in `jobs.json` is relative to this repo's directory (e.g. `news_reader/news_reader_reminder.sh`). Synapse looks for this repo at **`~/projects/Dendrite-cron-jobs`**.
 
-```json
-[
-  {
-    "id": "stand_up_reminder",
-    "name": "Stand-Up Reminder",
-    "description": "Speaks a TTS reminder to get up from your chair every hour.",
-    "script": "stand_up_reminder.sh",
-    "cron_expression": "0 8-22 * * *",
-    "enabled": true,
-    "created_at": "2026-06-20T16:00:00+05:30"
-  }
-]
-```
+### Synapse API
 
-| Field | Type | Description |
-|---|---|---|
-| `id` | `string` | Unique slug identifier |
-| `name` | `string` | Human-readable display name |
-| `description` | `string` | What this job does |
-| `script` | `string` | Filename of the bash script (relative to `~/projects/cron-jobs/`) |
-| `cron_expression` | `string` | The 5-field cron schedule |
-| `enabled` | `boolean` | Whether the job is currently active in the crontab |
-| `created_at` | `string` | ISO 8601 timestamp |
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET  | `/api/cron-jobs` | `{"jobs": [...]}` with live enabled state and a human-readable schedule |
+| POST | `/api/cron-jobs/{id}/toggle` | Body `{"enabled": true\|false}`. Comments/uncomments the crontab line |
+| GET  | `/api/cron-jobs/daemon` | Is `crond` running? |
+| POST | `/api/cron-jobs/daemon` | Body `{"enabled": true\|false}`. Starts/stops `crond` |
+| GET  | `/api/cron-jobs/crontab-raw` | Raw crontab text |
 
-### Why a JSON File Instead of a Database?
-
-1. Cron jobs are few in number (you'll have maybe 5-10 max)
-2. The **actual source of truth** for "is this running?" is always the crontab itself
-3. The JSON provides **display metadata** (name, description) that the crontab doesn't have
-4. No migration headaches — just read/write a file
+> Enabling a job that has no crontab line **adds** one (`<cron_expression> ~/projects/Dendrite-cron-jobs/<script>`). Disabling a job that has no line returns an error. So you can bootstrap jobs from the UI, but the schedule then comes from `jobs.json`.
 
 ---
 
-### Backend API (FastAPI)
+## Adding a new job
 
-Add these endpoints to the Synapse FastAPI backend:
-
-#### `GET /api/cron-jobs`
-
-Returns all registered cron jobs with their current status.
-
-**Implementation:**
-1. Read `~/projects/cron-jobs/jobs.json` for metadata
-2. Run `crontab -l` via `subprocess.run()` to get the live crontab
-3. For each job in `jobs.json`, check if its script appears uncommented in the crontab → set `enabled` accordingly
-4. Return the merged list
-
-**Response:**
-```json
-[
-  {
-    "id": "stand_up_reminder",
-    "name": "Stand-Up Reminder",
-    "description": "Speaks a TTS reminder to get up from your chair every hour.",
-    "script": "stand_up_reminder.sh",
-    "cron_expression": "0 8-22 * * *",
-    "cron_human": "Every hour from 8 AM to 10 PM",
-    "enabled": true,
-    "created_at": "2026-06-20T16:00:00+05:30"
-  }
-]
-```
-
-#### `POST /api/cron-jobs/{job_id}/toggle`
-
-Enables or disables a specific cron job.
-
-**Request Body:**
-```json
-{
-  "enabled": true
-}
-```
-
-**Implementation:**
-1. Read the current crontab via `subprocess.run(["crontab", "-l"], capture_output=True)`
-2. If `enabled: true` → uncomment the line containing the job's script name
-3. If `enabled: false` → comment out the line containing the job's script name
-4. Write the modified crontab back via `subprocess.run(["crontab", "-"], input=modified_crontab)`
-5. Update `jobs.json` to reflect the new state
-6. Return the updated job object
-
-**Python sketch:**
-```python
-import subprocess
-import json
-from pathlib import Path
-
-CRON_JOBS_DIR = Path.home() / "projects" / "cron-jobs"
-JOBS_FILE = CRON_JOBS_DIR / "jobs.json"
-
-def get_crontab() -> str:
-    """Read the current crontab."""
-    result = subprocess.run(
-        ["crontab", "-l"],
-        capture_output=True, text=True
-    )
-    return result.stdout if result.returncode == 0 else ""
-
-def set_crontab(content: str):
-    """Write a new crontab."""
-    subprocess.run(
-        ["crontab", "-"],
-        input=content, text=True, check=True
-    )
-
-def toggle_cron_job(script_name: str, enable: bool):
-    """Enable or disable a cron job by commenting/uncommenting its line."""
-    crontab = get_crontab()
-    lines = crontab.strip().split("\n")
-    new_lines = []
-
-    for line in lines:
-        if script_name in line:
-            if enable:
-                # Remove leading # to enable
-                new_lines.append(line.lstrip("#").lstrip())
-            else:
-                # Add # to disable
-                if not line.startswith("#"):
-                    new_lines.append(f"#{line}")
-                else:
-                    new_lines.append(line)
-        else:
-            new_lines.append(line)
-
-    set_crontab("\n".join(new_lines) + "\n")
-```
-
-#### `GET /api/cron-jobs/daemon-status`
-
-Checks if `crond` is running.
-
-**Implementation:**
-```python
-def is_crond_running() -> bool:
-    result = subprocess.run(["pgrep", "crond"], capture_output=True)
-    return result.returncode == 0
-```
+1. Create `<job_name>/<job_name>.sh` here, start it with `#!/data/data/com.termux/files/usr/bin/bash`, use **absolute paths** (cron has a minimal `$PATH`), and commit it.
+2. Pull/copy it to the phone and `chmod +x` it (see [SETUP.md](./SETUP.md)).
+3. Add its line to the crontab (`crontab -e`).
+4. Add its entry to `Synapse/backend/routers/cronjobs/jobs.json`, so the Cron tab can show it.
 
 ---
 
-### Frontend (React)
+## Notes
 
-Add a new tab/page to the Synapse React frontend.
-
-#### UI Layout
-
-```
-┌─────────────────────────────────────────────────────┐
-│  ⏰ Cron Jobs                      crond: 🟢 Active │
-├─────────────────────────────────────────────────────┤
-│                                                     │
-│  ┌─────────────────────────────────────────────┐    │
-│  │ 🪑 Stand-Up Reminder              [🔵 ON ]  │    │
-│  │ Every hour from 8 AM to 10 PM               │    │
-│  │ Speaks a TTS reminder to get up             │    │
-│  └─────────────────────────────────────────────┘    │
-│                                                     │
-│  ┌─────────────────────────────────────────────┐    │
-│  │ 💧 Hydration Reminder             [⚪ OFF]  │    │
-│  │ Every 30 minutes, 9 AM to 5 PM             │    │
-│  │ Reminds you to drink water                  │    │
-│  └─────────────────────────────────────────────┘    │
-│                                                     │
-└─────────────────────────────────────────────────────┘
-```
-
-#### Key Components
-
-| Component | Description |
-|---|---|
-| `CronJobsPage` | Main page/tab container. Fetches jobs from `GET /api/cron-jobs` |
-| `CronJobCard` | Individual job card showing name, human-readable schedule, description, and toggle |
-| `DaemonStatus` | Small indicator showing if `crond` is running (polls `GET /api/cron-jobs/daemon-status`) |
-
-#### Toggle Interaction
-
-```
-User flips toggle → POST /api/cron-jobs/{id}/toggle → Backend comments/uncomments crontab line → Refetch jobs list → UI updates
-```
-
----
-
-## Security Considerations
-
-> [!WARNING]
-> **Never allow arbitrary command execution.** The backend should only operate on:
-> 1. Scripts that exist in `~/projects/cron-jobs/`
-> 2. Jobs registered in `jobs.json`
->
-> Validate that the `script` field matches an actual file in the cron-jobs directory before any crontab modification.
-
-> [!IMPORTANT]
-> **Path validation**: Always resolve the script path and confirm it's within `~/projects/cron-jobs/` to prevent path traversal attacks (e.g., `../../etc/passwd`).
-
----
-
-## Existing Server Context
-
-| Property | Value |
-|---|---|
-| **Server** | Xiaomi 11 Lite 5G NE (Termux) |
-| **Backend Framework** | FastAPI (Python) |
-| **Frontend Framework** | React (Vite) |
-| **Cron daemon** | `cronie` package → `crond` |
-| **Scripts directory** | `~/projects/cron-jobs/` |
-| **Metadata file** | `~/projects/cron-jobs/jobs.json` |
-| **API base URL** | Determined by Synapse's existing config |
-
----
-
-## Files to Reference
-
-- [stand_up_reminder.sh](./stand_up_reminder.sh) — Example cron job script (TTS-based)
-- [SETUP.md](./SETUP.md) — Server-side setup guide with all CLI commands
-- Synapse codebase — for existing API patterns, router structure, and frontend component conventions
+- Logs: `stand_up_reminder/reminder.log` and `battery_checker/battery.log`, both inside this repo's folders on the phone.
+- While the battery stays below 15% and discharging, the battery alert repeats every 15 minutes. The threshold is `THRESHOLD` at the top of the script.
+- With ACC charge limiting, `status` may read `NOT_CHARGING` while plugged in, which correctly does not trigger the alert.
+- Jobs rely on **Termux:API** (TTS, vibration). The Android app must be installed, not just the `termux-api` package.
+- The phone's media volume must be audible for TTS jobs.

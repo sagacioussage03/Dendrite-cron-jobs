@@ -10,7 +10,7 @@
 # to make sure you actually hear it.
 # ============================================================
 
-LOG_FILE="$HOME/projects/cron-jobs/stand_up_reminder/reminder.log"
+LOG_FILE="$HOME/projects/Dendrite-cron-jobs/stand_up_reminder/reminder.log"
 
 # Log the trigger time
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Stand-up reminder triggered" >> "$LOG_FILE"

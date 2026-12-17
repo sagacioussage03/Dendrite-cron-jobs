@@ -1,191 +1,134 @@
 # 🔧 Cron Jobs — Setup & Deployment Guide
 
-> How to deploy and manage cron jobs on the Xiaomi 11 Lite 5G NE Termux server.
+> How to deploy and manage the jobs in this repo on the Xiaomi 11 Lite 5G NE Termux server. See [README.md](./README.md) for what each job does and how Synapse integrates.
 
 ---
 
 ## Prerequisites
 
-You need two packages:
-
 ```bash
-pkg install cronie termux-api
+pkg install cronie termux-api git
 ```
 
-- **`cronie`** — Provides the `crond` daemon and `crontab` command.
-- **`termux-api`** — Provides `termux-tts-speak`, `termux-vibrate`, `termux-notification`, etc. (likely already installed).
+- **`cronie`** provides the `crond` daemon and `crontab` command.
+- **`termux-api`** provides `termux-tts-speak`, `termux-vibrate`, `termux-battery-status`, etc.
 
 > [!NOTE]
-> Make sure the **Termux:API** Android app is also installed from F-Droid/GitHub — the `termux-api` package alone won't work without it.
+> The **Termux:API Android app** (F-Droid/GitHub) must also be installed. The package alone does not work.
 
 ---
 
-## Deploying a Cron Job (Step by Step)
+## Deploying the repo
 
-### 1. Copy the Script to the Server
-
-From your PC (where this repo lives), use `scp`:
-
-```bash
-scp cron-jobs/stand_up_reminder.sh xiaomi-server:~/projects/cron-jobs/
-```
-
-### 2. Make It Executable
-
-SSH into the server and run:
+The repo lives at `~/projects/Dendrite-cron-jobs` on the phone (Synapse expects exactly this path).
 
 ```bash
 ssh xiaomi-server
-chmod +x ~/projects/cron-jobs/stand_up_reminder.sh
+mkdir -p ~/projects && cd ~/projects
+git clone <your-repo-url> Dendrite-cron-jobs     # first time
+# later: cd Dendrite-cron-jobs && git pull
+
+chmod +x Dendrite-cron-jobs/*/*.sh
 ```
 
-### 3. Test It Manually First
+### News Reader virtualenv
 
 ```bash
-~/projects/cron-jobs/stand_up_reminder.sh
+cd ~/projects/Dendrite-cron-jobs/news_reader
+python -m venv .venv_news_reader
+source .venv_news_reader/bin/activate
+pip install -r requirements.txt
+deactivate
 ```
 
-You should hear the phone speak the reminders aloud. If not, test TTS directly:
+### Test a script by hand first
 
 ```bash
-termux-tts-speak "Hello, this is a test."
+~/projects/Dendrite-cron-jobs/stand_up_reminder/stand_up_reminder.sh
+termux-tts-speak "Hello, this is a test."     # if nothing is heard
 ```
 
-### 4. Add the Crontab Entry
+---
+
+## Adding crontab entries
+
+Either use the **Synapse Cron tab** (enabling a job that has no entry adds it) or do it by hand:
 
 ```bash
 crontab -e
 ```
 
-This opens your crontab file in an editor. Add this line:
-
 ```
-0 8-22 * * * ~/projects/cron-jobs/stand_up_reminder.sh
-```
-
-**Reading it**: "At minute 0, for every hour from 8 through 22, every day of every month, every day of the week — run `stand_up_reminder.sh`."
-
-Save and exit. Verify with:
-
-```bash
-crontab -l
+0 8-22 * * *        ~/projects/Dendrite-cron-jobs/stand_up_reminder/stand_up_reminder.sh
+5 8 * * *           ~/projects/Dendrite-cron-jobs/news_reader/news_reader_reminder.sh
+2,17,32,47 * * * *  ~/projects/Dendrite-cron-jobs/battery_checker/battery_monitor.sh
 ```
 
-### 5. Start the Cron Daemon
+Verify with `crontab -l`.
 
-```bash
-crond
-```
-
-That's it. `crond` runs in the background and will execute your jobs on schedule.
-
-Verify it's running:
-
-```bash
-pgrep crond
-```
+> [!IMPORTANT]
+> Synapse recognises a job by finding its `script` path from `jobs.json` (e.g. `news_reader/news_reader_reminder.sh`) inside a crontab line. Keep that substring intact when editing by hand.
 
 ---
 
-## Boot Automation — Starting `crond` on Reboot
+## Starting `crond`
 
-Create a separate boot script so `crond` starts automatically when the phone boots:
+```bash
+crond
+pgrep crond && echo "Running" || echo "Not running"
+```
+
+### Start on boot
 
 ```bash
 cat > ~/.termux/boot/start-crond << 'EOF'
 #!/data/data/com.termux/files/usr/bin/bash
-# Start the cron daemon on boot
 crond
 EOF
-
 chmod +x ~/.termux/boot/start-crond
 ```
 
-> [!TIP]
-> Boot scripts execute in alphabetical order. `start-crond` runs after `start-sshd`, which is fine — there are no ordering dependencies between them.
+Boot scripts run in alphabetical order. `start-crond` runs after `start-sshd`, with no ordering dependency.
 
 ---
 
-## Managing Cron Jobs Manually
+## Managing jobs from the command line
 
-This section covers how to add, remove, enable, and disable individual cron jobs from the command line — useful for understanding how the Synapse backend would do it programmatically.
-
-### List All Active Cron Jobs
+(Synapse does the equivalent through its API.)
 
 ```bash
+# List
 crontab -l
-```
 
-Output example:
-```
-0 8-22 * * * ~/projects/cron-jobs/stand_up_reminder.sh
-*/30 * * * * ~/projects/cron-jobs/some_other_job.sh
-```
+# Add without opening an editor
+(crontab -l 2>/dev/null; echo "*/15 9-17 * * 1-5 ~/projects/Dendrite-cron-jobs/hydration/hydration.sh") | crontab -
 
-### Add a New Cron Job
-
-```bash
-# Append a new entry without opening an editor
-(crontab -l 2>/dev/null; echo "*/15 9-17 * * 1-5 ~/projects/cron-jobs/hydration_reminder.sh") | crontab -
-```
-
-**Breaking this down:**
-1. `crontab -l 2>/dev/null` — Get existing entries (suppress error if empty)
-2. `; echo "..."` — Append the new entry
-3. `| crontab -` — Pipe the combined output back as the new crontab
-
-### Remove a Specific Cron Job
-
-```bash
-# Remove a specific line by grep-ing it out
+# Remove
 crontab -l | grep -v "stand_up_reminder.sh" | crontab -
-```
 
-This prints all lines *except* the one matching `stand_up_reminder.sh`, then sets that as the new crontab.
-
-### Disable a Cron Job (Comment Out)
-
-```bash
-# Comment out a specific job (disable without removing)
+# Disable (comment out)
 crontab -l | sed 's|^\(.*stand_up_reminder.sh\)$|#\1|' | crontab -
-```
 
-### Enable a Cron Job (Uncomment)
-
-```bash
-# Re-enable a commented-out job
+# Enable (uncomment)
 crontab -l | sed 's|^#\(.*stand_up_reminder.sh\)$|\1|' | crontab -
-```
 
-### Check if `crond` Is Running
-
-```bash
-pgrep crond && echo "Running" || echo "Not running"
-```
-
-### Start / Stop / Restart `crond`
-
-```bash
-# Start
-crond
-
-# Stop
-pkill crond
-
-# Restart
-pkill crond && crond
+# crond control
+crond            # start
+pkill crond      # stop
+pkill crond && crond   # restart
 ```
 
 ---
 
-## Cron Expression Cheat Sheet
+## Cron expression cheat sheet
 
 | Expression | Meaning |
 |---|---|
 | `0 8-22 * * *` | Every hour from 8 AM to 10 PM |
+| `5 8 * * *` | 8:05 AM daily |
+| `2,17,32,47 * * * *` | Four times an hour, every 15 minutes |
 | `*/15 * * * *` | Every 15 minutes |
-| `0 9 * * 1-5` | 9 AM, Monday through Friday |
-| `30 6 * * *` | 6:30 AM every day |
+| `0 9 * * 1-5` | 9 AM, Monday to Friday |
 | `0 */2 * * *` | Every 2 hours |
 | `0 0 1 * *` | Midnight on the 1st of every month |
 
@@ -195,8 +138,10 @@ pkill crond && crond
 
 | Symptom | Fix |
 |---|---|
-| Job doesn't run | Is `crond` running? Check `pgrep crond` |
-| TTS doesn't speak | Test `termux-tts-speak "test"` directly. Check Termux:API app is installed |
-| Script runs but no sound | Phone might be on silent. Check media volume |
-| `crontab: command not found` | Install cronie: `pkg install cronie` |
-| Jobs work manually but not from cron | Use full paths in scripts. Cron has a minimal `$PATH` |
+| Job doesn't run | Is `crond` running? `pgrep crond` |
+| TTS doesn't speak | Test `termux-tts-speak "test"`. Check that the Termux:API app is installed |
+| Runs but no sound | Phone on silent. Check the media volume |
+| `crontab: command not found` | `pkg install cronie` |
+| Works manually, not from cron | Use absolute paths in scripts. Cron has a minimal `$PATH` |
+| News Reader prints "Virtual environment not found" | Create `.venv_news_reader` (see above) |
+| Battery Checker never speaks | It only fires below 15% **and** `DISCHARGING`. Test with `termux-battery-status` and lower `THRESHOLD` temporarily |
